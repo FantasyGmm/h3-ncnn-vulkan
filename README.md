@@ -387,6 +387,10 @@ On Windows, use MSYS2 UCRT64 with GCC, CMake, Ninja, Make, NASM, diffutils and P
 
 Use `-DUSE_SYSTEM_NCNN=ON` for an installed ncnn with Vulkan and batch support. Select system image libraries with `USE_SYSTEM_JPEG`, `USE_SYSTEM_PNG`, `USE_SYSTEM_WEBP` or `USE_SYSTEM_ZLIB`. System PNG uses system zlib. For prebuilt static codecs, set `H3_MEDIA_PREFIX` to the installation prefix.
 
+### Optional BF16 weight loading
+
+With an ncnn build that provides `NCNN_MODELBIN_AUTO_BF16`, set `NCNN_KEEP_BF16=1` before starting H3 to keep eligible tagged BF16 weights in their original format during FFN loading. This skips conversion to FP32 and back. The option is off by default. Builds with older ncnn headers continue to use the original loader.
+
 ## Sample Videos
 
 The examples below use this project's Vulkan pipeline, the base MiniMax H3 model, and the 50-point BF16 modulation banks. Each video runs at 24 fps and includes its generated stereo audio. Expand a command to see the full prompt, output size and seed.

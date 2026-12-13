@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -281,10 +282,24 @@ bool load_weight(Weight& weight, const ncnn::ModelBin& mb, int k, int n, bool sc
 {
     if (k <= 0 || n <= 0 || uint64_t(k) * n > std::numeric_limits<int>::max())
         return false;
-    const auto source = mb.load(k * n, 0);
-    if (source.empty() || source.elembits() != 32)
+    int type = 0;
+#ifdef NCNN_MODELBIN_AUTO_BF16
+    const char* mode = std::getenv("NCNN_KEEP_BF16");
+    if (mode && std::strcmp(mode, "1") == 0)
+        type = NCNN_MODELBIN_AUTO_BF16;
+#endif
+    const auto source = mb.load(k * n, type);
+    if (source.empty())
         return false;
     weight.layout = WeightLayout::Rows;
+    if (type && source.elembits() == 16)
+    {
+        // Tagged BF16 is already in the row layout consumed by prepare_weight.
+        weight.host = source;
+        return true;
+    }
+    if (source.elembits() != 32)
+        return false;
     if (scaled_fp16)
     {
         weight.host.create(source.w, size_t(2u));
