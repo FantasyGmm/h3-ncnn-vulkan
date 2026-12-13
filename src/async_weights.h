@@ -5,8 +5,8 @@
 #include <datareader.h>
 #include <windows.h>
 
-#include <cstdint>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -41,8 +41,8 @@ public:
             }
             CloseHandle(file_);
         }
-        if (memory_)
-            VirtualFree(memory_, 0, MEM_RELEASE);
+        if (data_)
+            VirtualFree(data_, 0, MEM_RELEASE);
     }
 
     bool open(const char* path)
@@ -68,13 +68,13 @@ public:
             return false;
 
         size_ = static_cast<uint64_t>(length.QuadPart);
-        memory_ = static_cast<unsigned char*>(VirtualAlloc(nullptr, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (!memory_)
+        data_ = static_cast<unsigned char*>(VirtualAlloc(nullptr, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!data_)
             return false;
         for (size_t i = 0; i < depth && issued_ < size_; ++i)
         {
             auto& slot = slots_[i];
-            slot.data = memory_ + block * i;
+            slot.data = data_ + block * i;
             slot.io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!slot.io.hEvent || !issue(slot))
                 return false;
@@ -147,7 +147,7 @@ private:
     }
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
-    unsigned char* memory_ = nullptr;
+    unsigned char* data_ = nullptr;
     uint64_t size_ = 0;
     mutable uint64_t issued_ = 0;
     mutable uint64_t consumed_ = 0;
