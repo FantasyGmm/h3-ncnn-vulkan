@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "models.h"
+#include "async_weights.h"
 #include "runtime.h"
 #include "lora.h"
 #include "reference_kv.h"
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace h3
@@ -291,8 +294,37 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
             return nullptr;
         }
     }
-    if (lora_ ? !lora_->load_model(error, *net, component, path + ".ncnn.bin")
-              : net->load_model((path + ".ncnn.bin").c_str()) != 0)
+    const auto load_weights = [&](const std::string& file)
+    {
+        if (lora_)
+            return lora_->load_model(error, *net, component, file);
+#if defined(_WIN32)
+        const char* mode = std::getenv("H3_WEIGHT_IO");
+        if (bf16 && mode && std::strcmp(mode, "stream") == 0
+            && memory_plan_.ram_budget >= plan.load_ram
+            && memory_plan_.ram_budget - plan.load_ram >= AsyncWeightReader::capacity)
+        {
+            AsyncWeightReader reader;
+            if (reader.open(file.c_str()))
+            {
+                std::fprintf(stderr, "streaming %s, %zu MiB buffer\n", model_path(component),
+                    AsyncWeightReader::capacity / (size_t)kMiB);
+                if (net->load_model(reader) != 0)
+                    return false;
+                if (!reader.complete())
+                {
+                    error = "incomplete or trailing weight data in " + file;
+                    return false;
+                }
+                return true;
+            }
+            // No model state has been changed yet.
+            std::fprintf(stderr, "async reader unavailable, using default loader\n");
+        }
+#endif
+        return net->load_model(file.c_str()) == 0;
+    };
+    if (!load_weights(path + ".ncnn.bin"))
     {
         if (error.empty())
             error = "cannot load " + path + ".ncnn.bin";

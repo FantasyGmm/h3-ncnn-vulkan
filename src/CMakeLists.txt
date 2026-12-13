@@ -113,6 +113,16 @@ if(WIN32)
     target_link_libraries(h3-ncnn-vulkan PRIVATE psapi)
 endif()
 
+if(WIN32 AND BUILD_TESTING)
+    enable_testing()
+    add_executable(test_async_weights ../tests/test_async_weights.cpp)
+    target_include_directories(test_async_weights PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(test_async_weights PRIVATE cxx_std_17)
+    target_compile_options(test_async_weights PRIVATE ${h3_cxx_options})
+    target_link_libraries(test_async_weights PRIVATE ncnn Threads::Threads)
+    add_test(NAME async_weights COMMAND test_async_weights)
+endif()
+
 install(TARGETS h3-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES "${H3_PROJECT_DIR}/README.md" "${H3_PROJECT_DIR}/LICENSE"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/h3-ncnn-vulkan)

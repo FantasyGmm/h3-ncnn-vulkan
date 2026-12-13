@@ -148,6 +148,11 @@ T2VA and FL2VA share the DiT in `transformer/fl2va/`. Ref2VA uses `transformer/r
 - Additional disk space for streamed weights. Set `H3_WEIGHT_TMPDIR` to a disk-backed directory with tens of GiB free when paging.
 - RAM and VRAM for the requested resolution, frame count, prompt and references.
 
+On Windows, set `H3_WEIGHT_IO=stream` to overlap sequential reads of the original BF16 model files with weight preparation.
+The reader uses up to eight 4 MiB requests. It falls back to the default reader if the RAM budget has less than 32 MiB of
+headroom during loading or the reader cannot be initialized. LoRA loading and disk weight paging are unchanged.
+Leave the variable unset for the default behavior.
+
 The table gives RAM and VRAM budgets for disk weight streaming. Each pair is rounded up to a multiple of 128 MiB and checked together with `--estimate-memory` with discrete Vulkan memory layouts. Entries above the available device memory describe the requirements of the graph. Other Vulkan devices may select a different attention path.
 
 | Output resolution | Frames | Duration | RAM budget (MiB) | VRAM budget (MiB) |
