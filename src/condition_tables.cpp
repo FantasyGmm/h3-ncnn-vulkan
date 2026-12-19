@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -273,7 +274,13 @@ bool ModulationBank::prepare(std::string& error, H3ModelSet& models, bool refere
         std::ostringstream id;
         id << std::hex << hash_bytes(kHashStart, header.data(), header.size());
         path = dit / "fixed-build" / "banks" / (id.str() + ".bin");
-        if (open(path, header))
+        bool found = open(path, header);
+        if (const char* cache = std::getenv("H3_WEIGHT_TMPDIR"); cache && *cache && !found)
+        {
+            path = fs::path(cache) / "modulation-banks" / (reference ? "ref2va" : "fl2va") / (id.str() + ".bin");
+            found = open(path, header);
+        }
+        if (found)
         {
             if (needs_bake)
                 *needs_bake = false;

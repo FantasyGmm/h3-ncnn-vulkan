@@ -2,6 +2,7 @@
 #include "transformer_tiles.h"
 #include "attention_layout.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "h3ffn.h"
 
 #include <blob.h>
@@ -130,6 +131,7 @@ bool register_transformer_tiles(ncnn::Net& net, AttentionKernels* kernels, Bf16R
 {
     return register_h3ffn(net, reader) && register_attention_tiles(net, kernels)
         && register_attention_layout(net, kernels)
+        && register_headgroup_attention(net, kernels)
         && net.register_custom_layer("H3TransformerTiles", create_tiles, nullptr, &net) == 0;
 }
 }

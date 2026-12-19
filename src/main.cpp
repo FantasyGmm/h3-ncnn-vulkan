@@ -5,8 +5,15 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <string_view>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace
 {
@@ -35,9 +42,21 @@ void print_usage()
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
         "  --rough-mode 0|1|2|3              exact, alternate text, alternate full, freeze full (default: 0)\n"
+        "  --draft-scale VALUE               coarse-to-fine draft scale in (0,1), 0=off (default: 0)\n"
+        "  --draft-steps N                   draft denoising steps before full-res refine (default: steps/2)\n"
+        "  --latent-upscaler DIR             ncnn 3D latent upscaler directory (upscaler_in/upscaler_out)\n"
+        "  --upscale-size W,H                target pixel dimensions after 3D latent upscaling (multiples of 32)\n"
+        "  --upscale-scale VALUE             upscale multiplier for 3D latent upscaler (e.g. 1.5, 2.0)\n"
+        "  --sparse-attn N                   Radial block-sparse attention temporal window in latent frames (0=off)\n"
+        "  --md-window N                     Flat-VRAM MultiDiffusion sliding window in video frames (0=off, e.g. 73)\n"
+        "  --md-overlap N                    MultiDiffusion overlap in video frames (default: 22)\n"
+        "  --md-blend MODE                   Window blend: pin (default, clean-history), warmup, average\n"
+        "  --preview-dir DIR                 save 0-VAE live denoising preview PNGs after each DiT step\n"
+        "  --serve                           persistent worker mode reading RUN <argc> jobs from stdin\n"
         "  --kv-cache-mib N                  Vulkan K/V cache ceiling (default: 6144)\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 Vulkan memory budget (0=auto, default)\n"
+        "  --strict-vram                     abort if any stage requires PCIe weight paging (100% VRAM resident only)\n"
         "  --estimate-memory                 calculate the memory plan without running inference\n");
 }
 
@@ -66,6 +85,11 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         if (option == "--estimate-memory")
         {
             config.estimate_memory = true;
+            continue;
+        }
+        if (option == "--strict-vram")
+        {
+            config.strict_vram = true;
             continue;
         }
         if (i + 1 == argc)
@@ -156,6 +180,42 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         }
         else if (option == "--rough-mode")
             config.rough_mode = number<int>(error, value, option);
+        else if (option == "--draft-scale")
+        {
+            if (!h3::parse_float(std::string(value), request.draft_scale))
+                return fail("invalid --draft-scale value");
+        }
+        else if (option == "--draft-steps")
+            request.draft_steps = number<int>(error, value, option);
+        else if (option == "--latent-upscaler")
+            request.latent_upscaler = std::string(value);
+        else if (option == "--upscale-size")
+        {
+            const auto comma = value.find(',');
+            if (comma == std::string_view::npos)
+                return fail("--upscale-size expects WIDTH,HEIGHT");
+            request.upscale_width = number<int>(error, value.substr(0, comma), option);
+            request.upscale_height = number<int>(error, value.substr(comma + 1), option);
+        }
+        else if (option == "--upscale-scale")
+        {
+            if (!h3::parse_float(std::string(value), request.upscale_scale))
+                return fail("invalid --upscale-scale value");
+        }
+        else if (option == "--sparse-attn")
+            request.sparse_attn = number<int>(error, value, option);
+        else if (option == "--md-window")
+            request.md_window = number<int>(error, value, option);
+        else if (option == "--md-overlap")
+            request.md_overlap = number<int>(error, value, option);
+        else if (option == "--md-blend")
+        {
+            if (value != "pin" && value != "warmup" && value != "average")
+                return fail("--md-blend expects pin, warmup, or average");
+            request.md_blend = std::string(value);
+        }
+        else if (option == "--preview-dir")
+            request.preview_dir = std::string(value);
         else if (option == "--kv-cache-mib")
             config.kv_cache_mib = number<int>(error, value, option);
         else if (option == "--seed" || option == "-r")
@@ -254,6 +314,15 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         return fail("invalid frame count, step count, reference short edge or GPU index");
     if (config.rough_mode < 0 || config.rough_mode > 3 || config.kv_cache_mib <= 0)
         return fail("invalid rough mode or K/V cache ceiling");
+    if (request.draft_scale < 0.f || request.draft_scale >= 1.f || request.draft_steps < 0)
+        return fail("invalid --draft-scale (expected 0 or (0, 1)) or --draft-steps");
+    if ((request.upscale_width == 0) != (request.upscale_height == 0) || request.upscale_width < 0
+        || request.upscale_height < 0 || request.upscale_width > 4096 || request.upscale_height > 4096
+        || request.upscale_width % 32 || request.upscale_height % 32 || request.upscale_scale < 0.f
+        || request.upscale_scale > 4.f)
+        return fail("invalid --upscale-size (multiples of 32 up to 4096) or --upscale-scale");
+    if (request.sparse_attn < 0)
+        return fail("invalid --sparse-attn (expected >= 0)");
     if (config.bake_modulations >= 0 && (config.rough_mode || !images.empty()
             || !request.references.empty() || !request.last_image.empty()))
         return fail("modulation baking takes a workflow and condition type without media inputs");
@@ -263,11 +332,149 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    std::vector<std::string> utf8_storage;
+    std::vector<char*> utf8_argv;
+    int wargc = 0;
+    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc))
+    {
+        utf8_storage.reserve(wargc);
+        utf8_argv.reserve(wargc);
+        for (int i = 0; i < wargc; i++)
+        {
+            const int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+            std::string s(len > 0 ? len - 1 : 0, '\0');
+            if (len > 1)
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), len, nullptr, nullptr);
+            utf8_storage.push_back(std::move(s));
+        }
+        LocalFree(wargv);
+        for (auto& s : utf8_storage)
+            utf8_argv.push_back(s.data());
+        argc = wargc;
+        argv = utf8_argv.data();
+    }
+#endif
     if (argc == 1 || (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")))
     {
         print_usage();
         return argc == 1 ? 1 : 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--serve")
+    {
+        std::fprintf(stdout, "H3_SERVE_READY\n");
+        std::fflush(stdout);
+        std::vector<h3::BatchJob> batch_jobs;
+        const auto read_serve_job = [&](int n, h3::BatchJob& out, std::string& error, bool& eof) -> bool
+        {
+            if (n < 1 || n > 256)
+            {
+                error = "invalid arg count";
+                return false;
+            }
+            std::vector<std::string> args;
+            args.reserve((size_t)n + 1);
+            args.emplace_back(argv[0]);
+            for (int i = 0; i < n; i++)
+            {
+                std::string tok;
+                if (!std::getline(std::cin, tok))
+                {
+                    eof = true;
+                    return false;
+                }
+                while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n'))
+                    tok.pop_back();
+                std::string unescaped;
+                unescaped.reserve(tok.size());
+                for (size_t j = 0; j < tok.size(); j++)
+                {
+                    if (tok[j] == '\\' && j + 1 < tok.size())
+                    {
+                        const char next = tok[++j];
+                        if (next == 'n') unescaped.push_back('\n');
+                        else if (next == 'r') unescaped.push_back('\r');
+                        else unescaped.push_back(next);
+                    }
+                    else
+                        unescaped.push_back(tok[j]);
+                }
+                args.push_back(std::move(unescaped));
+            }
+            std::vector<char*> cargv;
+            cargv.reserve(args.size() + 1);
+            for (auto& s : args)
+                cargv.push_back(s.data());
+            cargv.push_back(nullptr);
+            if (!parse(error, (int)args.size(), cargv.data(), out.config, out.request))
+                return false;
+            out.request.persistent_cache = true;
+            return true;
+        };
+        const auto reply_serve = [](bool ok, std::string error)
+        {
+            if (ok)
+                std::fprintf(stdout, "H3_SERVE_OK\n");
+            else
+            {
+                for (char& ch : error)
+                    if (ch == '\r' || ch == '\n') ch = ' ';
+                std::fprintf(stdout, "H3_SERVE_ERR %s\n", error.c_str());
+            }
+            std::fflush(stdout);
+        };
+
+        std::string line;
+        while (std::getline(std::cin, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            if (line.empty())
+                continue;
+            if (line == "QUIT")
+                break;
+            if (line == "BATCH_BEGIN")
+            {
+                batch_jobs.clear();
+                reply_serve(true, {});
+            }
+            else if (line.rfind("BATCH_ADD ", 0) == 0)
+            {
+                const int n = std::atoi(line.c_str() + 10);
+                h3::BatchJob job;
+                std::string error;
+                bool eof = false;
+                const bool ok = read_serve_job(n, job, error, eof);
+                if (eof)
+                    break;
+                if (ok)
+                    batch_jobs.push_back(std::move(job));
+                reply_serve(ok, std::move(error));
+            }
+            else if (line == "BATCH_RUN")
+            {
+                std::string error;
+                const bool ok = h3::generate_batch(error, batch_jobs);
+                batch_jobs.clear();
+                reply_serve(ok, std::move(error));
+            }
+            else if (line.rfind("RUN ", 0) == 0)
+            {
+                const int n = std::atoi(line.c_str() + 4);
+                h3::BatchJob job;
+                std::string error;
+                bool eof = false;
+                bool ok = read_serve_job(n, job, error, eof);
+                if (eof)
+                    break;
+                if (ok)
+                    ok = h3::generate(error, job.config, job.request);
+                reply_serve(ok, std::move(error));
+            }
+        }
+        return 0;
+    }
+
     h3::RuntimeConfig config;
     h3::GenerateRequest request;
     std::string error;

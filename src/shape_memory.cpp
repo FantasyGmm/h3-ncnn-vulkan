@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shape_memory.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "h3_config.h"
 #include "h3ffn.h"
 #include "transformer_tiles.h"
@@ -618,6 +619,24 @@ private:
             result.scalar_bytes = layout_.bf16 && !(get(31) & 4) ? 2 : 4;
             return { result };
         }
+        if (node.type == "QuantGemm")
+        {
+            const uint64_t n = static_cast<uint64_t>(get(1)), k = static_cast<uint64_t>(get(2));
+            const uint64_t ka = checked_at(error, first.dimensions, 0);
+            if (!error.empty())
+                return {};
+            if (!ka || ka != k)
+            {
+                error = "QuantGemm input/weight K dimensions differ: " + node.name;
+                return {};
+            }
+            const uint64_t m = checked_at(error, first.dimensions, 1);
+            if (!error.empty())
+                return {};
+            auto result = make({ n, m }, false);
+            result.scalar_bytes = first.scalar_bytes;
+            return { result };
+        }
         if (node.type == "Reshape")
         {
             std::vector<int64_t> dimensions;
@@ -905,6 +924,16 @@ private:
         }
         if (node.type == "ResourceImageRows")
             return { first };
+        if (node.type == "H3HeadGroupAttention")
+        {
+            const uint64_t heads = static_cast<uint64_t>(get(5, kDiTHeads));
+            const uint64_t rows = checked_at(error, first.dimensions, 1);
+            if (!error.empty())
+                return {};
+            auto result = make({ heads * kDiTHeadWidth, rows }, false);
+            result.packing = first.packing;
+            return { result };
+        }
         if (node.type == "SDPA" || node.type == "H3AttentionTiles")
         {
             auto result = make({ checked_at(error, input, 2).dimensions[0], checked_at(error, first.dimensions, 1),
@@ -1519,7 +1548,7 @@ private:
             for (size_t i = 0; i < input_shapes.size(); i++)
             {
                 auto desired = node.type == "Gemm" || node.type == "H3AttentionTiles" || node.type == "H3FFN"
-                    || node.type == "H3AttentionLayout"
+                    || node.type == "H3AttentionLayout" || node.type == "H3HeadGroupAttention"
                     ? input_shapes[i] : input_shapes[i].packed(node.type != "SDPA");
                 if (layout_.bf16 && (node.integer(error, 31) & 4) && node.type != "Packing")
                     desired.scalar_bytes = 4;
@@ -1537,7 +1566,50 @@ private:
                 }
             }
         std::vector<Value> result;
-        if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
+        if (layout_.gpu && !request_.external_operators && node.type == "H3HeadGroupAttention")
+        {
+            const auto& x = checked_at(error, input_shapes, 0);
+            if (!error.empty())
+                return;
+            const uint64_t T = checked_at(error, x.dimensions, 1);
+            const uint64_t K = checked_at(error, x.dimensions, 0);
+            const uint64_t heads = static_cast<uint64_t>(node.integer(error, 5, kDiTHeads));
+            if (!error.empty())
+                return;
+            const uint64_t G = static_cast<uint64_t>(choose_head_group_size(static_cast<int>(heads), static_cast<int>(T)));
+            const uint32_t scalar = layout_.bf16 ? 2 : 4;
+            auto out_shape = shape({ heads * kDiTHeadWidth, T }, scalar, false);
+            out_shape.packing = x.packing;
+            result.push_back(allocate(error, out_shape, node.name));
+            if (!error.empty())
+                return;
+
+            std::vector<Value> scratch;
+            auto add_scratch = [&](MemoryShape s, const char* label)
+            {
+                if (!error.empty())
+                    return;
+                scratch.push_back(allocate(error, std::move(s), node.name + label));
+            };
+            auto raw_g = shape({ G * kDiTHeadWidth, T }, scalar, false);
+            raw_g.packing = x.packing;
+            add_scratch(raw_g, " raw_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " q_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " k_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " v_g");
+            add_scratch(shape({ kDiTHeadWidth, T, G }, scalar, false), " attn_g");
+            const int act_copies = (T <= 18000) ? 3 : 1;
+            for (int c = 0; c < act_copies; c++)
+            {
+                add_scratch(shape({ K, T }, 1, false), " act_i8");
+                add_scratch(shape({ T }, 4, false), " act_scale");
+            }
+            for (const auto& s : scratch)
+                release(error, s);
+            if (!error.empty())
+                return;
+        }
+        else if (layout_.gpu && !request_.external_operators && (node.type == "SDPA" || node.type == "H3AttentionTiles"))
         {
             gpu_attention(error, node, input_shapes, result);
             if (!error.empty())
@@ -2311,6 +2383,35 @@ void inspect_weight_storage(std::string& error, const std::string& path, MemoryG
                     return;
             }
         }
+        else if (node.type == "QuantGemm")
+        {
+            const uint64_t qtype = get(0), n = get(1), k = get(2), gs = get(3, 32);
+            const uint64_t num_groups = gs ? (k / gs) : 0;
+            const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
+                                  : (qtype == 3 || qtype == 5) ? multiply(error, n, k / 2)
+                                                               : multiply(error, n, k);
+            const uint64_t sbytes = (qtype == 5)
+                                  ? add(error, multiply(error, n, num_groups), multiply(error, add(error, n, k), 4))
+                                  : (qtype == 6)
+                                  ? multiply(error, add(error, n, k), 4)
+                                  : multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+            if (!error.empty())
+                return;
+            const uint64_t total_q = add(error, qbytes, sbytes);
+            if (!error.empty())
+                return;
+            if (offset > total || total_q > total - offset)
+            {
+                error = "QuantGemm tensor storage exceeds the weight file: " + node.name;
+                return;
+            }
+            if (spans)
+                (*spans)[node.name].push_back(
+                    { offset, multiply(error, n, k), total_q, static_cast<uint32_t>(qtype) });
+            if (!error.empty())
+                return;
+            offset += total_q;
+        }
         else if (node.type == "Convolution" || node.type == "Convolution3D" || node.type == "ConvolutionDepthWise"
             || node.type == "Deconvolution" || node.type == "DeconvolutionDepthWise")
         {
@@ -2689,6 +2790,27 @@ std::vector<WeightAllocation> model_weight_allocations(
                     return {};
             }
             value.host_loading_scratch = layout.gpu ? add(error, source, converted) : source;
+            if (!error.empty())
+                return {};
+        }
+        else if (node.type == "QuantGemm")
+        {
+            const uint64_t qtype = static_cast<uint64_t>(get(0)), n = static_cast<uint64_t>(get(1)),
+                           k = static_cast<uint64_t>(get(2)), gs = static_cast<uint64_t>(get(3, 32));
+            const uint64_t num_groups = gs ? (k / gs) : 0;
+            const uint64_t qbytes = (qtype == 4) ? multiply(error, n, k / 4)
+                                  : (qtype == 3 || qtype == 5) ? multiply(error, n, k / 2)
+                                                               : multiply(error, n, k);
+            const uint64_t sbytes = (qtype == 5)
+                                  ? add(error, multiply(error, n, num_groups), multiply(error, add(error, n, k), 4))
+                                  : (qtype == 6)
+                                  ? multiply(error, add(error, n, k), 4)
+                                  : multiply(error, multiply(error, n, num_groups), (qtype == 3 || qtype == 4) ? 4 : 2);
+            if (!error.empty())
+                return {};
+            value.tensors.push_back(qbytes);
+            value.tensors.push_back(sbytes);
+            value.host_loading_scratch = add(error, qbytes, sbytes);
             if (!error.empty())
                 return {};
         }

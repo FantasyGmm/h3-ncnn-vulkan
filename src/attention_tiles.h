@@ -9,7 +9,10 @@
 namespace ncnn
 {
 class Net;
+class Option;
 class Pipeline;
+class VkCompute;
+class VkMat;
 class VulkanDevice;
 }
 
@@ -27,11 +30,19 @@ struct AttentionPipelines
 {
     std::unique_ptr<ncnn::Pipeline> contiguous;
     std::unique_ptr<ncnn::Pipeline> segmented;
+    std::unique_ptr<ncnn::Pipeline> contiguous_sparse;
+    std::unique_ptr<ncnn::Pipeline> segmented_sparse;
     int tile = 0;
     int threads = 0;
 
-    const ncnn::Pipeline* pipeline(bool split) const
+    const ncnn::Pipeline* pipeline(bool split, bool sparse = false) const
     {
+        if (sparse)
+        {
+            const ncnn::Pipeline* p = split ? segmented_sparse.get() : contiguous_sparse.get();
+            if (p)
+                return p;
+        }
         return split ? segmented.get() : contiguous.get();
     }
 };
@@ -54,10 +65,14 @@ struct AttentionKernels
     int unpack_heads = 0;
     int scaled_heads = 0;
     ReferenceKVCache* cache = nullptr;
+    int sparse_text_rows = 0;
+    int sparse_video_rows = 0;
+    int sparse_frame_tokens = 0;
+    int sparse_window = 0;
 
-    const ncnn::Pipeline* pipeline(bool split, int unpack) const
+    const ncnn::Pipeline* pipeline(bool split, int unpack, bool sparse = false) const
     {
-        return (unpack ? unpacked : direct).pipeline(split);
+        return (unpack ? unpacked : direct).pipeline(split, sparse);
     }
     bool supports_segmented(int unpack, bool scaled) const
     {
@@ -92,6 +107,9 @@ bool attention_head_groups(const std::vector<AttentionPlane>& planes, int keys, 
     std::vector<int>& head_counts);
 
 void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevice* device);
+int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
+    int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale);
 bool direct_attention_plane(uint64_t width, uint64_t heads, uint64_t batch, size_t scalar_bytes, unsigned pack);
 AttentionTile attention_tile(int queries, int keys, int heads, size_t scalar_bytes, bool flash, bool packed);
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels = nullptr);

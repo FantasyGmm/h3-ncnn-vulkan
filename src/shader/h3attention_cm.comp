@@ -62,7 +62,12 @@ layout(constant_id = 12) const uint PACK1 = 0;
 const bool cache_query = CACHE_Q == 1;
 const bool cache_query_shared = CACHE_Q == 2;
 const bool prefetch_key = PREFETCH_K == 1;
+#if H3_SPARSE
+// A skipped key group cannot prefetch the following group.
+const bool prefetch_key_tile = false;
+#else
 const bool prefetch_key_tile = PREFETCH_K == 2;
+#endif
 
 const uint Nd8 = N / 8;
 const uint Kd8 = K / 8;
@@ -127,7 +132,38 @@ layout(push_constant) uniform parameter
     uint RK_base;
     uint RV_base;
 #endif
+#if H3_SPARSE
+    int sparse_text_rows;
+    int sparse_video_rows;
+    int sparse_frame_tokens;
+    int sparse_window;
+    int sparse_q_offset;
+#endif
 } p;
+
+#if H3_SPARSE
+bool sparse_skip_tile(bool q_in_video, uint tq0, uint tq1, uint total_frames, uint stride, uint k_start, uint k_end)
+{
+    if (!q_in_video)
+        return false;
+    const uint v_start = uint(p.sparse_text_rows);
+    const uint v_end = v_start + uint(p.sparse_video_rows);
+    if (k_start < v_start || k_end > v_end)
+        return false;
+    const uint ft = uint(p.sparse_frame_tokens);
+    const uint tk0 = (k_start - v_start) / ft;
+    const uint tk1 = (k_end - 1u - v_start) / ft;
+    if (tk0 == 0u || tk1 + 1u >= total_frames)
+        return false;
+    const uint dist = (tq1 < tk0) ? (tk0 - tq1) : ((tk1 < tq0) ? (tq0 - tk1) : 0u);
+    if (dist <= uint(p.sparse_window))
+        return false;
+    const uint b0 = tk0 / stride;
+    if (tk0 == b0 * stride || b0 != (tk1 / stride))
+        return false;
+    return true;
+}
+#endif
 
 // each pack4 holds four heads at the same feature, gather eight features of one head
 uvec4 gather_head(uvec4 a, uvec4 b, uvec4 c, uvec4 d, uint head)
@@ -622,9 +658,28 @@ void main()
         barrier();
     }
 
+#if H3_SPARSE
+    const uint q_wg_start = gl_WorkGroupID.x * M * UNROLL_SG_M * UNROLL_WG_M;
+    const uint q_wg_end = min(q_wg_start + M * UNROLL_SG_M * UNROLL_WG_M, uint(p.src_seqlen));
+    const uint sp_v_start = uint(p.sparse_text_rows);
+    const uint sp_v_end = sp_v_start + uint(p.sparse_video_rows);
+    const uint sp_qa0 = q_wg_start + uint(p.sparse_q_offset);
+    const uint sp_qa1 = q_wg_end + uint(p.sparse_q_offset);
+    const bool sp_q_video = (p.sparse_window > 0 && p.sparse_frame_tokens > 0 && p.sparse_video_rows > 0
+        && sp_qa0 >= sp_v_start && sp_qa1 <= sp_v_end);
+    const uint sp_ft = max(1u, uint(p.sparse_frame_tokens));
+    const uint sp_total_frames = uint(p.sparse_video_rows) / sp_ft;
+    const uint sp_stride = max(4u, sp_total_frames / 10u);
+    const uint sp_tq0 = sp_q_video ? (sp_qa0 - sp_v_start) / sp_ft : 0u;
+    const uint sp_tq1 = sp_q_video ? (sp_qa1 - 1u - sp_v_start) / sp_ft : 0u;
+#endif
     [[dont_unroll]] for (uint first = 0; first < p.dst_seqlen; first += KEY_GROUP)
     {
         const uint end = min(first + KEY_GROUP, uint(p.dst_seqlen));
+#if H3_SPARSE
+        if (sparse_skip_tile(sp_q_video, sp_tq0, sp_tq1, sp_total_frames, sp_stride, first, end))
+            continue;
+#endif
         const KeyTile tile = key_tile(head, first, KEY_GROUP);
         MAT_ACC qkm[UNROLL_P_N][UNROLL_SG_M];
         [[unroll]] for (uint zp = 0; zp < UNROLL_P_N; zp++)

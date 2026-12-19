@@ -5,9 +5,11 @@
 #include "lora.h"
 #include "reference_kv.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "transformer_graph.h"
 #include "transformer_tiles.h"
 #include "snake.h"
+#include "quant_gemm.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -57,9 +59,9 @@ const char* model_path(Component component)
 
 bool model_bf16(Component component)
 {
-    return component == Component::Text || component == Component::TransformerCore
-        || component == Component::ReferenceTransformerCore || component == Component::Modulations
-        || component == Component::ReferenceModulations;
+    return component == Component::Text || component == Component::VideoDecoder
+        || component == Component::TransformerCore || component == Component::ReferenceTransformerCore
+        || component == Component::Modulations || component == Component::ReferenceModulations;
 }
 
 bool model_subgroup_ops(Component component, const ncnn::VulkanDevice* device)
@@ -68,11 +70,9 @@ bool model_subgroup_ops(Component component, const ncnn::VulkanDevice* device)
     return component != Component::TemporalVideoEncoder || device->info.vendor_id() != 0x10de;
 }
 
-namespace
+struct ReusableWorkspace
 {
-struct VulkanWorkspace
-{
-    explicit VulkanWorkspace(const ncnn::VulkanDevice* device)
+    explicit ReusableWorkspace(const ncnn::VulkanDevice* device)
         : blob(device)
         , staging(device)
     {
@@ -81,6 +81,15 @@ struct VulkanWorkspace
     ncnn::VkBlobAllocator blob;
     ncnn::VkStagingAllocator staging;
 };
+
+void destroy_reusable_workspace(ReusableWorkspace* workspace)
+{
+    delete workspace;
+}
+
+ReusableWorkspacePtr make_reusable_workspace(const ncnn::VulkanDevice* device)
+{
+    return ReusableWorkspacePtr(new ReusableWorkspace(device), &destroy_reusable_workspace);
 }
 
 H3ModelSet::H3ModelSet(std::string& error, const std::string& directory, int gpu, int rough_mode, uint64_t kv_cache_limit)
@@ -220,6 +229,13 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         available.vram_available = std::min(available.vram_available, vram);
         if (!replan())
             return nullptr;
+        if (strict_vram_ && plan.paged && (plan.host_weights || plan.disk_weights))
+        {
+            error = std::string("--strict-vram: ") + component_name(component)
+                + " requires PCIe weight paging (host " + std::to_string(plan.host_weights / kMiB)
+                + " MiB, disk " + std::to_string(plan.disk_weights / kMiB) + " MiB)";
+            return nullptr;
+        }
     }
 }
 
@@ -230,6 +246,7 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
     const bool bf16 = model_bf16(component);
     const std::string path = directory_ + "/" + model_path(component);
     auto net = std::make_unique<ncnn::Net>();
+    qwenimage::register_quant_gemm_layer(*net);
     net->set_vulkan_device(gpu_);
     if ((component == Component::AudioEncoder || component == Component::AudioDecoder) && !register_snake_layer(*net))
     {
@@ -243,6 +260,7 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
     net->opt.use_fp16_arithmetic = false;
     net->opt.use_bf16_packed = bf16;
     net->opt.use_bf16_storage = bf16;
+    net->opt.use_cooperative_matrix = bf16;
     net->opt.use_winograd_convolution = false;
     net->opt.use_local_pool_allocator = false;
     if (plan.paged)
@@ -298,9 +316,10 @@ std::unique_ptr<ncnn::Net> H3ModelSet::load(std::string& error, Component compon
                 error = "cannot register transformer tiles";
                 return nullptr;
             }
+            const bool headgroup_qkv = !rough && !lora_ && attention && device_supports_headgroup_qkv(device());
             const bool segmented = attention && attention->supports_segmented(attention->unpack_heads, memory_plan_.scaled_fp16);
             prepare_transformer_graph(error, graph, rough, plan.ffn_rows, plan.ffn_keep_weights, segmented,
-                attention && attention->pack_keys_values(), memory_plan_.scaled_fp16);
+                attention && attention->pack_keys_values(), memory_plan_.scaled_fp16, headgroup_qkv);
             if (!error.empty())
                 return nullptr;
         }
@@ -391,10 +410,14 @@ ncnn::Mat unpack_float32(std::string& error, const ncnn::Mat& value)
 }
 
 bool run_model(std::string& error, const ncnn::Net& net, const std::vector<ModelInput>& inputs,
-    const std::vector<const char*>& names, std::vector<ncnn::Mat>& outputs, bool active_only)
+    const std::vector<const char*>& names, std::vector<ncnn::Mat>& outputs, bool active_only,
+    ReusableWorkspace* shared_workspace)
 {
     const auto* device = net.vulkan_device();
-    VulkanWorkspace workspace(device);
+    std::unique_ptr<ReusableWorkspace> owned_workspace;
+    if (!shared_workspace)
+        owned_workspace = std::make_unique<ReusableWorkspace>(device);
+    ReusableWorkspace& workspace = shared_workspace ? *shared_workspace : *owned_workspace;
     ncnn::Option raw_upload = net.opt;
     raw_upload.blob_vkallocator = &workspace.blob;
     raw_upload.staging_vkallocator = &workspace.staging;

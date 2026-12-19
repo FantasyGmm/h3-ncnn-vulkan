@@ -37,8 +37,12 @@ add_executable(h3-ncnn-vulkan
     scheduler.cpp
     attention_layout.cpp
     attention_tiles.cpp
+    headgroup_attention.cpp
     transformer_tiles.cpp
     transformer.cpp
+    quant_gemm.cpp
+    latent_upscaler.cpp
+    dwd_decoder.cpp
     vae.cpp
     vae_encoder.cpp
     vae_tiles.cpp
@@ -121,7 +125,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(h3-ncnn-vulkan PRIVATE ncnn ${DEPS_CODEC_LIBRARIES} Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi)
+    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi shell32)
 endif()
 
 install(TARGETS h3-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -131,3 +135,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/LICENSE.txt"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/h3-ncnn-vulkan RENAME ncnn-LICENSE.txt OPTIONAL)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/glslang/LICENSE.txt"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/h3-ncnn-vulkan RENAME glslang-LICENSE.txt OPTIONAL)
+
+if(WIN32)
+    enable_language(RC)
+    target_sources(h3-ncnn-vulkan PRIVATE h3.rc)
+endif()

@@ -17,8 +17,11 @@
 #include <climits>
 #include <cmath>
 #include <map>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
+#include <string>
 
 namespace h3
 {
@@ -202,7 +205,7 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
         return;
 
     // only the specialization constants change between tile candidates
-    std::map<const char*, std::vector<uint32_t>> modules;
+    std::map<const char*, std::vector<uint32_t>> modules[2];
     const auto compile = [&](AttentionPipelines& pipelines, const char* const (&shaders)[2], int threads, int sg, int rows,
                              std::initializer_list<int> values, AttentionPrecision precision = AttentionPrecision::BF16)
     {
@@ -211,6 +214,8 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
             return false;
 
         const bool scaled = precision == AttentionPrecision::ScaledFP16;
+        const bool is_cm = (precision == AttentionPrecision::BF16)
+            && (+shaders == +attention_cm_convert_p_shaders || +shaders == +attention_cm_shaders);
         std::vector<ncnn::vk_specialization_type> specs(values.size() + scaled);
         size_t index = 0;
         for (int value : values)
@@ -220,17 +225,24 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
 
         AttentionPipelines result;
         bool retry_segmented = false;
+        for (int sparse = 0; sparse <= int(is_cm); sparse++)
         for (int segmented = 0; segmented <= int(kernels.cache != nullptr); segmented++)
         {
             const uint32_t buffers = (segmented ? 8 : 4) + (precision != AttentionPrecision::BF16);
-            const uint32_t words = segmented ? 24 : 13;
+            const uint32_t words = (segmented ? 24 : 13) + (sparse ? 5 : 0);
             if (buffers > limits.maxPerStageDescriptorStorageBuffers || buffers > limits.maxDescriptorSetStorageBuffers
                 || 4 * (words + 6) > limits.maxPushConstantsSize)
                 break;
-            auto entry = modules.try_emplace(shaders[segmented]);
+            auto entry = modules[sparse].try_emplace(shaders[segmented]);
             auto& spirv = entry.first->second;
-            if (entry.second && ncnn::compile_spirv_module(shaders[segmented], opt, spirv))
-                spirv.clear();
+            if (entry.second)
+            {
+                std::string source(shaders[segmented]);
+                if (sparse)
+                    source.insert(source.find('\n',source.find("#version"))+1, "#define H3_SPARSE 1\n");
+                if (ncnn::compile_spirv_module(source.c_str(), opt, spirv))
+                    spirv.clear();
+            }
             if (spirv.empty())
                 break;
             auto pipeline = std::make_unique<ncnn::Pipeline>(device);
@@ -241,12 +253,15 @@ void create_attention_kernels(AttentionKernels& kernels, const ncnn::VulkanDevic
                 break;
             if (pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs))
             {
-                retry_segmented = segmented;
+                if (!sparse) retry_segmented = segmented;
                 break;
             }
             if (pipeline->shader_info().binding_count != int(buffers) || pipeline->shader_info().push_constant_count != int(words))
                 break;
-            (segmented ? result.segmented : result.contiguous) = std::move(pipeline);
+            if (sparse)
+                (segmented ? result.segmented_sparse : result.contiguous_sparse) = std::move(pipeline);
+            else
+                (segmented ? result.segmented : result.contiguous) = std::move(pipeline);
         }
         if (!result.contiguous)
             return false;
@@ -839,11 +854,25 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         &kv.prefix[0], &kv.prefix[1], &kv.reference_audio[0], &kv.reference_audio[1] };
     const size_t count_bindings = segmented ? 8 : 4;
     const size_t base_index = segmented ? 16 : 9;
-    std::vector<ncnn::vk_constant_type> constants(base_index + count_bindings);
+    const size_t sparse_index = base_index + count_bindings;
+    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
+    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads, use_sparse);
+    if (!pipeline)
+        return -1;
+    const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == int(sparse_index + 5));
+    std::vector<ncnn::vk_constant_type> constants(sparse_active ? sparse_index + 5 : sparse_index);
     constants[0].f = scale;
     constants[1].i = q.h;
     constants[2].i = keys;
     constants[8].u32 = 0;
+    if (sparse_active)
+    {
+        constants[sparse_index + 0].i = kernels.sparse_text_rows;
+        constants[sparse_index + 1].i = kernels.sparse_video_rows;
+        constants[sparse_index + 2].i = kernels.sparse_frame_tokens;
+        constants[sparse_index + 3].i = kernels.sparse_window;
+        constants[sparse_index + 4].i = 0;
+    }
     if (segmented)
     {
         constants[9].i = kv.rows.prefix;
@@ -859,19 +888,16 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
         if (!attention_plane(tensor, geometry[i]))
             return -1;
     }
-    const auto* pipeline = kernels.pipeline(segmented, kernels.unpack_heads);
-    if (!pipeline)
-        return -1;
     auto dispatch_limits = attention_dispatch_limits(kernels, device, kernels.unpack_heads);
     std::vector<int> head_counts;
     const auto* scaled = kernels.scaled_fp16.pipeline(segmented);
     const auto* fallback = kernels.range_fallback.pipeline(segmented);
     const auto scaled_limits = scaled_attention_dispatch_limits(kernels, device, kernels.scaled_heads);
-    const bool emulate = kernels.use_scaled_fp16 && kernels.convert_fp16 && scaled && fallback
+    const bool emulate = !sparse_active && kernels.use_scaled_fp16 && kernels.convert_fp16 && scaled && fallback
         && attention_head_groups(geometry, keys, scaled_limits, head_counts);
     if (!emulate && !attention_head_groups(geometry, keys, dispatch_limits, head_counts))
     {
-        pipeline = kernels.pipeline(segmented, 0);
+        pipeline = kernels.pipeline(segmented, 0, sparse_active);
         if (!dispatch_limits.unpack_heads || !pipeline)
             return -1;
         dispatch_limits = attention_dispatch_limits(kernels, device);
@@ -917,6 +943,8 @@ int direct_attention(const AttentionKernels& kernels, const ncnn::VulkanDevice* 
             }
             constants[1].i = rows;
             constants[3].i = count;
+            if (sparse_active)
+                constants[sparse_index + 4].i = row + (segmented ? kv.rows.prefix : 0);
             ncnn::VkMat dispatcher;
             dispatcher.w = int((uint64_t(rows) + pass_limits.tile - 1) / pass_limits.tile * pass_limits.threads);
             dispatcher.h = 1;
@@ -1140,6 +1168,83 @@ ncnn::Layer* create_attention_tiles(void* kernels)
 {
     return new AttentionTiles(static_cast<AttentionKernels*>(kernels));
 }
+}
+
+int run_direct_attention_group(const AttentionKernels& kernels, const ncnn::VulkanDevice* device,
+    const ncnn::VkMat& q, const ncnn::VkMat& k, const ncnn::VkMat& v, ncnn::VkMat& output,
+    int num_heads, ncnn::VkCompute& cmd, const ncnn::Option& opt, float scale)
+{
+    if (!device || num_heads <= 0 || q.elempack != 1 || k.elempack != 1 || v.elempack != 1
+        || q.c != num_heads || k.c != num_heads || v.c != num_heads)
+        return -1;
+    if (output.empty() || output.w != kDiTHeadWidth || output.h != q.h || output.c != num_heads || output.elempack != 1)
+    {
+        output.create(kDiTHeadWidth, q.h, num_heads, size_t(2), 1, opt.workspace_vkallocator);
+        if (output.empty())
+            return -100;
+    }
+
+    const int keys = k.h;
+    const bool use_sparse = kernels.sparse_window > 0 && kernels.sparse_frame_tokens > 0 && kernels.sparse_video_rows > 0;
+    const auto* pipeline = kernels.pipeline(false, 1, use_sparse);
+    if (!pipeline)
+        return -1;
+    const bool sparse_active = use_sparse && (pipeline->shader_info().push_constant_count == 18);
+    std::vector<ncnn::vk_constant_type> constants(sparse_active ? 18 : 13);
+    constants[0].f = scale;
+    constants[1].i = q.h;
+    constants[2].i = keys;
+    constants[3].i = num_heads;
+    constants[8].u32 = 0;
+    if (sparse_active)
+    {
+        constants[13].i = kernels.sparse_text_rows;
+        constants[14].i = kernels.sparse_video_rows;
+        constants[15].i = kernels.sparse_frame_tokens;
+        constants[16].i = kernels.sparse_window;
+        constants[17].i = 0;
+    }
+
+    const ncnn::VkMat* planes[4] = { &q, &k, &v, &output };
+    std::vector<AttentionPlane> geometry(4);
+    for (int i = 0; i < 4; i++)
+    {
+        if (!attention_plane(*planes[i], geometry[i]))
+            return -1;
+        constants[4 + i].i = int(planes[i]->cstep);
+    }
+
+    auto dispatch_limits = attention_dispatch_limits(kernels, device, 1);
+    std::array<AttentionBinding, 8> ranges;
+    std::vector<ncnn::VkMat> bindings(4);
+    for (int row = 0; row < q.h;)
+    {
+        const int rows = attention_window(geometry, keys, dispatch_limits, 0, num_heads, row, ranges);
+        if (!rows)
+            return -1;
+        for (int i = 0; i < 4; i++)
+        {
+            auto& view = bindings[i];
+            view = *planes[i];
+            view.offset = size_t(ranges[i].offset);
+            view.h = ranges[i].rows;
+            view.c = num_heads;
+            view.nstep = size_t(ranges[i].bytes) / view.elemsize;
+            constants[9 + i].u32 = ranges[i].base;
+        }
+        constants[1].i = rows;
+        if (sparse_active)
+            constants[17].i = row;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = int((uint64_t(rows) + dispatch_limits.tile - 1) / dispatch_limits.tile * dispatch_limits.threads);
+        dispatcher.h = 1;
+        dispatcher.c = num_heads;
+        cmd.record_pipeline(pipeline, bindings, constants, dispatcher);
+        row += rows;
+        if (row < q.h && (cmd.submit_and_wait() || cmd.reset()))
+            return -1;
+    }
+    return 0;
 }
 
 bool register_attention_tiles(ncnn::Net& net, AttentionKernels* kernels)

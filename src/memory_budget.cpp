@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
 #include "attention_tiles.h"
+#include "headgroup_attention.h"
 #include "runtime.h"
 #include "h3_config.h"
 #include "lora.h"
@@ -766,8 +767,11 @@ static MemoryPlan plan_attention_memory(std::string& error, const std::string& m
 
             auto inventory = inspect ? base : *models.graphs[i];
             if (transformer)
+            {
+                const bool headgroup_qkv = !requests[i].front().rough && !lora && attention && device_supports_headgroup_qkv(device);
                 prepare_transformer_graph(error, inventory, requests[i].front().rough, 1024, 3, segmented,
-                    attention && attention->pack_keys_values(), scaled_fp16);
+                    attention && attention->pack_keys_values(), scaled_fp16, headgroup_qkv);
+            }
             if (error.empty() && inspect && layout.gemm_scaled_fp16)
                 inspect_gemm_weights(error, prefix + ".ncnn.bin", inventory, spans, layout,
                     [&](uint64_t offset, void* data) { return !lora || lora->patch_weight(component, offset, data); });
