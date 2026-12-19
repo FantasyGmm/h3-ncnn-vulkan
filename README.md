@@ -1,5 +1,24 @@
 # MiniMax-H3 ncnn Vulkan
 
+## H3 Studio engine branch
+
+This branch builds on [the BF16 weight-loading work](https://github.com/nihui/h3-ncnn-vulkan/pull/59) at `152e5f6cf7931c708a6b82be16b7e2a1db01219b`. The sampling and media extensions were ported from [HeiSir2014's 20261211 source](https://github.com/HeiSir2014/h3-ncnn-vulkan/tree/4b30ec5b62bcc3d4ec97379b6b521346fb67e5ce) to the upstream attention layout. Windows uses wide arguments and a UTF-8 application manifest. Set `H3_WEIGHT_TMPDIR` to a writable cache directory for generated modulation banks.
+
+CMake builds the static target `h3_core` (alias `h3::core`) and the `h3-ncnn-vulkan` executable. A C++17 host can link `h3::core`, include `pipeline.h`, populate `h3::RuntimeConfig` and `h3::GenerateRequest`, and call `h3::generate(error, config, request)`. The executable provides the command line and a persistent worker that call this API directly. Studio keeps this worker separate so cancellation and GPU faults stay isolated.
+
+| Feature | Arguments |
+| --- | --- |
+| Draft and refinement | `--draft-scale 0.5 --draft-steps 3` |
+| Radial sparse attention | `--sparse-attn 2` |
+| Sliding windows | `--md-window 39 --md-overlap 22 --md-blend pin` (also warmup or average) |
+| Latent upscaling | `--latent-upscaler DIR` with either `--upscale-scale 2` or `--upscale-size 768,512` |
+| Memory and previews | `--strict-vram`, `--preview-dir DIR` |
+| Persistent worker | `--serve` |
+
+The worker emits `H3_SERVE_READY`. Send `RUN N` followed by N UTF-8 argument lines, excluding the executable. Escape backslashes, LF and CR as `\\`, `\n`, `\r`. Wait for `H3_SERVE_OK` or `H3_SERVE_ERR message` before the next request. Progress is on stderr. Send `QUIT` to release the worker. The standalone CLI remains available.
+
+## Upstream guide
+
 :exclamation: :exclamation: :exclamation: More features and optimizations in progress
 
 ![CI](https://github.com/nihui/h3-ncnn-vulkan/workflows/CI/badge.svg)

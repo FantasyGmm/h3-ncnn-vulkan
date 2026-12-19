@@ -10,8 +10,7 @@ endif()
 
 get_filename_component(H3_PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
-add_executable(h3-ncnn-vulkan
-    main.cpp
+add_library(h3_core STATIC
     models.cpp
     bf16_reader.cpp
     snake.cpp
@@ -49,6 +48,9 @@ add_executable(h3-ncnn-vulkan
     audio_vae.cpp
     reference_input.cpp
     pipeline.cpp)
+add_library(h3::core ALIAS h3_core)
+add_executable(h3-ncnn-vulkan main.cpp)
+target_link_libraries(h3-ncnn-vulkan PRIVATE h3::core)
 # Embed the GLSL sources so installed binaries can compile for the selected device.
 foreach(shader h3ffn h3ffn_sg h3ffn_cm h3ffn_cm_packed_a h3ffn_bf16s_cm h3ffn_convert_fp16 h3ffn_pack_bf16
         h3attention h3attention_sg h3attention_cm h3attention_bf16s_cm
@@ -91,8 +93,8 @@ endforeach()
 configure_file(shader/h3ffn_shaders.h.in h3ffn_shaders.h @ONLY)
 configure_file(shader/h3attention_layout_shader.h.in h3attention_layout_shader.h @ONLY)
 configure_file(shader/h3attention_shaders.h.in h3attention_shaders.h @ONLY)
-target_include_directories(h3-ncnn-vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_features(h3-ncnn-vulkan PRIVATE cxx_std_17)
+target_include_directories(h3_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(h3_core PUBLIC cxx_std_17)
 option(NCNN_DISABLE_RTTI "Build without C++ RTTI" ON)
 option(NCNN_DISABLE_EXCEPTION "Build without C++ exceptions" ON)
 set(h3_cxx_options "")
@@ -111,21 +113,23 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         list(APPEND h3_cxx_options -fno-exceptions)
     endif()
 endif()
+target_compile_options(h3_core PRIVATE ${h3_cxx_options})
 target_compile_options(h3-ncnn-vulkan PRIVATE ${h3_cxx_options})
 
 include(deps_ncnn.cmake)
 # The Vulkan Gemm subclass uses private headers and shader ids from the bundled static ncnn.
 if(NOT USE_SYSTEM_NCNN AND NOT NCNN_SHARED_LIB AND WITH_LAYER_gemm)
-    target_sources(h3-ncnn-vulkan PRIVATE bf16_packed_gemm.cpp)
-    target_include_directories(h3-ncnn-vulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src/layer")
-    target_compile_definitions(h3-ncnn-vulkan PRIVATE H3_PACKED_BF16=1)
+    target_sources(h3_core PRIVATE bf16_packed_gemm.cpp)
+    target_include_directories(h3_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ncnn/src/layer")
+    target_compile_definitions(h3_core PRIVATE H3_PACKED_BF16=1)
 endif()
 include(deps_codec.cmake)
 find_package(Threads REQUIRED)
-target_link_libraries(h3-ncnn-vulkan PRIVATE ncnn ${DEPS_CODEC_LIBRARIES} Threads::Threads)
+target_link_libraries(h3_core PUBLIC ncnn PRIVATE ${DEPS_CODEC_LIBRARIES} Threads::Threads)
 
 if(WIN32)
-    target_link_libraries(h3-ncnn-vulkan PRIVATE psapi shell32)
+    target_link_libraries(h3_core PRIVATE psapi)
+    target_link_libraries(h3-ncnn-vulkan PRIVATE shell32)
 endif()
 
 install(TARGETS h3-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

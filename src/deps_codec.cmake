@@ -263,7 +263,7 @@ if(NOT H3_MEDIA_PREFIX)
     endif()
 
     foreach(codec IN LISTS bundled_codecs)
-        add_dependencies(h3-ncnn-vulkan deps-${codec})
+        add_dependencies(h3_core deps-${codec})
         foreach(notice LICENSE LICENSE.md LICENSE.txt LICENSE.TXT LICENSE.MIT COPYING COPYING.md PATENTS PATENTS.TXT NOTICE README.ijg)
             set(source "${CMAKE_CURRENT_SOURCE_DIR}/${codec}/${notice}")
             if(EXISTS "${source}")
@@ -284,6 +284,6 @@ if(H3_MEDIA_PREFIX AND system_codec_suffix)
     file(COPY "${codec_prefix}/include/" DESTINATION "${codec_includes}" ${exclude_headers})
 endif()
 
-target_include_directories(h3-ncnn-vulkan SYSTEM PRIVATE "${codec_includes}" "${codec_includes}/webm")
+target_include_directories(h3_core SYSTEM PRIVATE "${codec_includes}" "${codec_includes}/webm")
 install(DIRECTORY "${codec_prefix}/licenses/"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/h3-ncnn-vulkan OPTIONAL)
